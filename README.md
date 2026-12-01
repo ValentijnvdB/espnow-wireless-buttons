@@ -158,4 +158,4 @@ At the top of the sketches:
 
 ## License
 
-Choose a license before publishing (for example MIT) and add it as `LICENSE`.
+MIT
