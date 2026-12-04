@@ -1,15 +1,18 @@
-// ESP-NOW wireless buttons - CONTROLLER
+// ESP-NOW wireless buttons - CONTROLLER (clicker)
 //
 // All controllers run identical firmware. A controller is identified by its MAC address.
 //  - Listens to the master's time beacons and estimates the master clock (offset + drift).
-//  - On a button press, timestamps it in an interrupt, converts it to master time and
-//    broadcasts it (3 copies with the same id, the master drops the duplicates).
+//  - On a button press, timestamps it in an interrupt and keeps it in a queue until the
+//    master acknowledges it. Presses are sent one at a time, oldest first, and resent with
+//    an increasing random delay until the ACK arrives.
 //  - Announces itself with a HELLO after boot / after a master restart.
 //  - Accepts LED colour commands from the master.
 //
 // LED:  green (or the colour set by the master) = synchronised
 //       orange = no or outdated synchronisation (presses are flagged stale=1)
-//       short blue flash = press sent
+//       short blue flash = press acknowledged by the master
+//       short red flash  = press not acknowledged after 1 s (still being resent),
+//                          or a press was lost because the queue was full
 //
 // Wiring: each button between a GPIO and GND (internal pull-up, press = LOW).
 // Board: LOLIN C3 Pico, Tools > USB CDC On Boot = Enabled.
@@ -21,16 +24,27 @@
 // #define DEBUG_RX_LED   // uncomment: red flash on every received beacon
 // #define DEBUG_SYNC     // uncomment: print sync details for every beacon
 
-enum : uint8_t { PKT_BEACON = 1, PKT_PRESS = 2, PKT_HELLO = 3, PKT_CMD = 4 };
-struct Beacon { uint8_t type; uint32_t seq; uint32_t boot; int64_t t; };
-struct Press  { uint8_t type; uint8_t pin; uint8_t stale; uint16_t id; int64_t t; };
-struct Hello  { uint8_t type; };
-struct Cmd    { uint8_t type; uint8_t target[6]; uint8_t r, g, b; };
+const uint16_t FW_VERSION = 2;
 
-const int pins[] = {0, 1, 2, 4, 5, 6};
+// ---- radio packets (identical in master.ino) ----
+enum : uint8_t { PKT_BEACON = 1, PKT_PRESS = 2, PKT_HELLO = 3, PKT_CMD = 4, PKT_ACK = 5 };
+struct __attribute__((packed)) Beacon { uint8_t type; uint32_t seq; uint32_t boot; int64_t t; };
+struct __attribute__((packed)) Press {
+  uint8_t type; uint8_t btn; uint8_t stale; uint16_t fw;
+  uint32_t boot;    // controller boot id
+  uint32_t seq;     // press number since controller boot (0, 1, 2, ...)
+  uint32_t mboot;   // master boot id the timestamp refers to
+  int64_t t;        // press time in master time (us)
+};
+struct __attribute__((packed)) Hello  { uint8_t type; uint16_t fw; uint32_t boot; };
+struct __attribute__((packed)) Cmd    { uint8_t type; uint8_t target[6]; uint8_t r, g, b; };
+struct __attribute__((packed)) Ack    { uint8_t type; uint8_t target[6]; uint32_t boot; uint32_t seq; };
+
+const int pins[] = {0, 1, 2, 4, 5, 6};          // button 1..6
 const int N = sizeof(pins) / sizeof(pins[0]);
 uint8_t broadcastAddr[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 uint8_t myMac[6];
+uint32_t myBoot;                                // random per power-up, so the server can tell seq numbers apart
 
 // ---- clock synchronisation ----
 // Beacon jitter is one-sided (beacons arrive late, never early), so the mean is useless.
@@ -41,7 +55,8 @@ const int64_t STALE_US  = 20000000;     // 20 s without beacon = unsure
 const int MIN_SAMPLES   = 5;            // fewer valid beacons = unsure
 int64_t winT[WN], winOff[WN];           // local receive time, offset (master - local)
 int winIdx = 0, winCount = 0;
-uint32_t curBoot = 0;
+uint32_t curBoot = 0;                   // master boot id (written in onRecv)
+uint32_t estBoot = 0;                   // master boot id of the current estimate
 int64_t anchorOff = 0, anchorT = 0, lastBeaconT = 0;
 double estSlope = 0;                    // offset change per us (used by loop)
 double slopeVal = 0;                    // last good slope (only used in onRecv)
@@ -52,6 +67,7 @@ bool haveEst = false;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool gotBeacon = false;
 bool stale = true;
+int64_t goodSince = INT64_MAX;          // local time since when the sync is good without interruption
 #ifdef DEBUG_SYNC
 volatile int64_t dbgLate = 0;
 volatile uint32_t dbgSeq = 0;
@@ -63,28 +79,42 @@ volatile uint32_t helloAt = 0;
 volatile uint8_t cR = 0, cG = 10, cB = 0;   // base colour (default green)
 volatile bool colorNew = false;
 
-// ---- buttons ----
-const int64_t DEBOUNCE_US = 30000;      // 30 ms
+// ---- buttons: interrupt -> loop ----
+const int64_t DEBOUNCE_US = 20000;      // 20 ms
 volatile int64_t lastEdge[N];
-struct Ev { uint8_t pin; int64_t t; };
-const int QN = 16;
-volatile Ev q[QN];
-volatile uint8_t qHead = 0, qTail = 0;
-uint16_t pressId = 0;
-Press pend;                             // press currently being repeated
-int pendLeft = 0;
-uint32_t pendAt = 0;
+struct Ev { uint8_t btn; int64_t t; };
+const int IQN = 16;
+volatile Ev iq[IQN];
+volatile uint8_t iqHead = 0, iqTail = 0;
+volatile uint32_t iqDropped = 0;
+
+// ---- presses waiting for an ACK ----
+// Timestamps are kept in local time and converted to master time at every (re)send, so a
+// press made before the first beacon or before a master restart still gets a valid time.
+struct Pending { uint8_t btn; uint32_t seq; int64_t tLocal; };
+const int PQN = 64;
+Pending pq[PQN];
+int pqTail = 0, pqCount = 0;
+uint32_t nextSeq = 0;
+const uint32_t RETRY_MIN_MS = 30;       // first retry after 30 + random(0..30) ms, then doubling
+const uint32_t RETRY_MAX_MS = 1000;
+const uint32_t NOACK_FLASH_MS = 1000;   // red flash if the head press is not acked after this
+bool headSent = false;
+uint32_t headFirstSent = 0, headNextAt = 0, headBackoff = RETRY_MIN_MS;
+bool headWarned = false;
+volatile bool ackNew = false;
+volatile uint32_t ackSeq = 0;
 
 // ---- onboard RGB LED (WS2812 on GPIO 7) ----
 const int LED_PIN = 7;
 const int FLASH_MS = 80;
 uint32_t ledOffAt = 0;
 void ledBase() {
-  if (stale) neopixelWrite(LED_PIN, 20, 8, 0);   // orange: no/outdated sync
-  else       neopixelWrite(LED_PIN, cR, cG, cB); // configured colour (default green)
+  if (stale) rgbLedWrite(LED_PIN, 20, 8, 0);   // orange: no/outdated sync
+  else       rgbLedWrite(LED_PIN, cR, cG, cB); // configured colour (default green)
 }
 void ledFlash(uint8_t r, uint8_t g, uint8_t b) {
-  neopixelWrite(LED_PIN, r, g, b);
+  rgbLedWrite(LED_PIN, r, g, b);
   ledOffAt = millis() + FLASH_MS;
 }
 void ledUpdate() {
@@ -106,15 +136,25 @@ void IRAM_ATTR onButton(void *arg) {
   int64_t t = esp_timer_get_time();
   if (t - lastEdge[idx] < DEBOUNCE_US) return;   // ignore contact bounce
   lastEdge[idx] = t;
-  uint8_t next = (qHead + 1) % QN;
-  if (next == qTail) return;                     // queue full
-  q[qHead].pin = pins[idx];
-  q[qHead].t = t;
-  qHead = next;
+  uint8_t next = (iqHead + 1) % IQN;
+  if (next == iqTail) { iqDropped = iqDropped + 1; return; }   // queue full (loop is far behind)
+  iq[iqHead].btn = idx + 1;
+  iq[iqHead].t = t;
+  iqHead = next;
 }
 
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   int64_t now = esp_timer_get_time();            // capture the receive time as early as possible
+
+  if (len == sizeof(Ack) && data[0] == PKT_ACK) {     // acknowledgement of a press
+    Ack a;
+    memcpy(&a, data, sizeof(a));
+    if (memcmp(a.target, myMac, 6) == 0 && a.boot == myBoot) {
+      ackSeq = a.seq;
+      ackNew = true;
+    }
+    return;
+  }
 
   if (len == sizeof(Cmd) && data[0] == PKT_CMD) {     // colour command
     Cmd c;
@@ -215,6 +255,7 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   anchorOff = best;
   anchorT = now;
   estSlope = slope;
+  estBoot = b.boot;
   lastBeaconT = now;
   nValid = valid;
   haveEst = true;
@@ -227,11 +268,52 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   gotBeacon = true;
 }
 
+// Convert a local time to master time with the current estimate. Returns false if there is
+// no estimate yet (no beacon received since boot).
+bool toMaster(int64_t tLocal, int64_t *tMaster, uint32_t *mboot) {
+  portENTER_CRITICAL(&mux);
+  bool have = haveEst;
+  int64_t aOff = anchorOff, aT = anchorT;
+  double sl = estSlope;
+  uint32_t eb = estBoot;
+  portEXIT_CRITICAL(&mux);
+  if (!have) return false;
+  // local time + offset, drift-corrected to the moment of the press
+  *tMaster = tLocal + aOff + (int64_t)(sl * (double)(tLocal - aT));
+  *mboot = eb;
+  return true;
+}
+
+// Send (or resend) the oldest unacknowledged press.
+void sendHead() {
+  Pending &h = pq[pqTail];
+  int64_t tMaster;
+  uint32_t mboot;
+  if (!toMaster(h.tLocal, &tMaster, &mboot)) return;      // no sync yet: wait for the first beacon
+  // stale if the sync is unsure now, or was unsure (or interrupted) at the moment of the press
+  bool st = stale || h.tLocal < goodSince;
+  Press p = { PKT_PRESS, h.btn, (uint8_t)(st ? 1 : 0), FW_VERSION, myBoot, h.seq, mboot, tMaster };
+  esp_now_send(broadcastAddr, (uint8_t *)&p, sizeof(p));
+
+  uint32_t now = millis();
+  if (!headSent) {
+    headSent = true;
+    headFirstSent = now;
+    headBackoff = RETRY_MIN_MS;
+    Serial.printf("button %u seq %lu -> master time %lld us%s\n", h.btn, (unsigned long)h.seq,
+                  (long long)tMaster, st ? " [unsure]" : "");
+  } else {
+    headBackoff = min(headBackoff * 2, RETRY_MAX_MS);
+  }
+  headNextAt = now + headBackoff + random(0, RETRY_MIN_MS + 1);   // random part against collisions
+}
+
 void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);                      // printing must never block when no monitor is open
   WiFi.mode(WIFI_STA);
   WiFi.macAddress(myMac);
+  myBoot = esp_random();
   if (esp_now_init() != ESP_OK) {
     Serial.println("ESP-NOW init failed");
     return;
@@ -247,13 +329,17 @@ void setup() {
     attachInterruptArg(pins[i], onButton, (void *)(intptr_t)i, FALLING);
   }
   ledBase();
-  Serial.print("Controller ready. MAC: ");
-  Serial.println(WiFi.macAddress());
+  Serial.printf("Controller ready. MAC: %s  fw %u  boot %lu\n", WiFi.macAddress().c_str(), FW_VERSION,
+                (unsigned long)myBoot);
 }
 
 void loop() {
   bool s = isStale();
-  if (s != stale) { stale = s; if (!ledOffAt) ledBase(); }
+  if (s != stale) {
+    stale = s;
+    goodSince = stale ? INT64_MAX : esp_timer_get_time();
+    if (!ledOffAt) ledBase();
+  }
 
   if (colorNew) {                                // new colour received
     colorNew = false;
@@ -262,7 +348,7 @@ void loop() {
 
   if (helloPending && (int32_t)(millis() - helloAt) >= 0) {
     helloPending = false;
-    Hello h = { PKT_HELLO };
+    Hello h = { PKT_HELLO, FW_VERSION, myBoot };
     esp_now_send(broadcastAddr, (uint8_t *)&h, sizeof(h));
   }
 
@@ -277,39 +363,39 @@ void loop() {
 #endif
   }
 
-  if (pendLeft > 0 && (int32_t)(millis() - pendAt) >= 0) {    // repeat copies of a press
-    esp_now_send(broadcastAddr, (uint8_t *)&pend, sizeof(pend));
-    pendLeft--;
-    pendAt = millis() + random(4, 13);                        // random gap against collisions
+  // move presses from the interrupt queue to the pending queue (they stay in the interrupt
+  // queue while the pending queue is full)
+  while (iqTail != iqHead && pqCount < PQN) {
+    Pending &p = pq[(pqTail + pqCount) % PQN];
+    p.btn = iq[iqTail].btn;
+    p.tLocal = iq[iqTail].t;
+    p.seq = nextSeq++;
+    iqTail = (iqTail + 1) % IQN;
+    pqCount++;
+  }
+  if (iqDropped) {
+    Serial.printf("Queue full: %lu press(es) lost\n", (unsigned long)iqDropped);
+    iqDropped = 0;
+    ledFlash(60, 0, 0);                                       // red
   }
 
-  if (pendLeft == 0 && qTail != qHead) {
-    uint8_t pin = q[qTail].pin;
-    int64_t tLocal = q[qTail].t;
-    qTail = (qTail + 1) % QN;
+  if (ackNew) {
+    ackNew = false;
+    if (pqCount && headSent && ackSeq == pq[pqTail].seq) {   // head acknowledged: next one
+      pqTail = (pqTail + 1) % PQN;
+      pqCount--;
+      headSent = false;
+      headWarned = false;
+      ledFlash(0, 0, 60);                                     // blue: arrived
+    }
+  }
 
-    int64_t aOff, aT;
-    double sl;
-    bool have;
-    portENTER_CRITICAL(&mux);
-    aOff = anchorOff;
-    aT = anchorT;
-    sl = estSlope;
-    have = haveEst;
-    portEXIT_CRITICAL(&mux);
-
-    if (!have) {
-      Serial.println("No sync: button ignored");
-    } else {
-      // press time in master time = local time + offset, drift-corrected to the moment of the press
-      int64_t tMaster = tLocal + aOff + (int64_t)(sl * (double)(tLocal - aT));
-      pend = Press{ PKT_PRESS, pin, (uint8_t)(stale ? 1 : 0), pressId++, tMaster };
-      esp_now_send(broadcastAddr, (uint8_t *)&pend, sizeof(pend));
-      pendLeft = 2;
-      pendAt = millis() + random(4, 13);
-      ledFlash(0, 0, 60);                                      // blue: sent
-      Serial.printf("GPIO %u -> master time %lld us%s  (queue %lld ms)\n", pin, (long long)tMaster,
-                    stale ? " [unsure]" : "", (long long)((esp_timer_get_time() - tLocal) / 1000));
+  if (pqCount) {
+    if (!headSent || (int32_t)(millis() - headNextAt) >= 0) sendHead();
+    if (headSent && !headWarned && millis() - headFirstSent >= NOACK_FLASH_MS) {
+      headWarned = true;
+      ledFlash(60, 0, 0);                                     // red: no ack yet, still trying
+      Serial.printf("seq %lu not acknowledged yet, still resending\n", (unsigned long)pq[pqTail].seq);
     }
   }
 
